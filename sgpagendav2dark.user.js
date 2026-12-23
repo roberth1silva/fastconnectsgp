@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         SGP Agenda Plus & Design v3.3 - Auto (Light/Dark)
+// @name         SGP Agenda Plus & Design v3.4 - Auto (Light/Dark)
 // @namespace    http://tampermonkey.net/
-// @version      3.3
-// @description  SGP Agenda Plus & Design v3.3 - Auto (Light/Dark)
+// @version      3.4
+// @description  SGP Agenda Plus & Design v3.4 - Auto (Light/Dark) - dados da OS via rota autenticada da agenda
 // @author       Roberth
 // @match        https://fastconnect.sgp.net.br/admin/atendimento/agenda/view/*
 // @match        https://fastfibra.sgp.net.br/admin/atendimento/agenda/view/*
@@ -26,6 +26,9 @@
 const WATCHDOG_MS = 30000;
 const MAX_CONCURRENT = 6;     // requisições simultâneas à API do SGP
 const DEFAULT_THEME_MODE = 'auto'; // 'auto' | 'light' | 'dark'
+const usuario = "";
+const senha = "";
+const token = btoa(`${usuario}:${senha}`);
 
 // =========================
 // ESTADO
@@ -56,17 +59,31 @@ const localKey = d => d.toLocaleDateString('en-CA'); // yyyy-mm-dd no fuso local
 // Limita quantas requisições rodam ao mesmo tempo
 let activeRequests = 0;
 const requestQueue = [];
+
 function limited(fn) {
     return new Promise((resolve, reject) => {
         const run = () => {
             activeRequests++;
-            fn().then(resolve, reject).finally(() => {
-                activeRequests--;
-                if (requestQueue.length) requestQueue.shift()();
-            });
+
+            // Converte o resultado para uma Promise nativa,
+            // garantindo compatibilidade com .finally().
+            Promise.resolve()
+                .then(() => fn())
+                .then(resolve, reject)
+                .finally(() => {
+                    activeRequests--;
+
+                    if (requestQueue.length) {
+                        requestQueue.shift()();
+                    }
+                });
         };
-        if (activeRequests < MAX_CONCURRENT) run();
-        else requestQueue.push(run);
+
+        if (activeRequests < MAX_CONCURRENT) {
+            run();
+        } else {
+            requestQueue.push(run);
+        }
     });
 }
 
@@ -160,7 +177,7 @@ function groupedEvents(events) {
 // =========================
 
 (function hookCalendar() {
-    const HOOK_MARK = Symbol.for('sgpAgendaPlus.calendarHook.v33');
+    const HOOK_MARK = Symbol.for('sgpAgendaPlus.calendarHook.v34');
     let installed = false;
 
     function captureEvents(events) {
@@ -295,7 +312,7 @@ function groupedEvents(events) {
         installed = true;
 
         console.info(
-            '[Agenda Plus] Hook v3.3 instalado antes da criação do calendário.'
+            '[Agenda Plus] Hook v3.4 instalado antes da criação do calendário.'
         );
     }
 
@@ -445,7 +462,7 @@ function saveThemeMode(mode) {
 function parseColor(value) {
     const m = String(value || '').match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/i);
     if (!m) return null;
-    return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+    return { r: +m[1], g: +m[2], b: +m[6] === undefined ? 1 : +m[4] };
 }
 
 function relativeLuminance(c) {
@@ -876,51 +893,444 @@ function createElement() {
 // =========================
 // DADOS DA OS
 // =========================
-function fetchDataFromAPI(id, attempt = 1) {
+
+// O endpoint /api/os/list/id/{id} passou a responder 403 para a sessão do SGP
+// ("As credenciais de autenticação não foram fornecidas.").
+// Usamos a mesma rota HTML que o calendário nativo chama ao clicar em uma OS.
+const eventoOsUrl = id => `/admin/atendimento/os/${id}/agenda/evento/`;
+
+function decodeBasicEntities(value) {
+    return String(value ?? '')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#0*39;|&apos;/gi, "'")
+        .replace(/&amp;/gi, '&');
+}
+
+function cleanEventText(value) {
+    return decodeBasicEntities(String(value ?? '')
+        .replace(/<br\s*\/?>/gi, ' - ')
+        .replace(/<[^>]+>/g, ' '))
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+// O título do evento vem no formato:
+// "08:53 - NOME DO CLIENTE<br>VISITA TÉCNICA (eber)"
+function parseEventTitle(raw) {
+    const parts = String(raw ?? '').split(/<br\s*\/?>/i);
+    const clean = value => decodeBasicEntities(String(value ?? '').replace(/<[^>]+>/g, ' '))
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    let cliente = clean(parts[0] || '').replace(/^\d{1,2}:\d{2}\s*[-–]\s*/, '').trim();
+    let motivo = clean(parts.slice(1).join(' ') || '');
+    let tecnico = '';
+
+    const tm = motivo.match(/\(([^()]*)\)\s*$/);
+    if (tm) {
+        tecnico = cap(tm[1].replace(/\s+/g, ' ').trim());
+        motivo = motivo.slice(0, tm.index).trim();
+    }
+
+    return { cliente, motivo, tecnico };
+}
+
+function splitTechnicians(raw) {
+    let value = String(raw ?? '')
+        .replace(/<br\s*\/?>/gi, ',')
+        .replace(/<[^>]+>/g, ' ');
+    value = decodeBasicEntities(value).replace(/\s+/g, ' ').trim();
+    value = value
+        .replace(/^(t[eé]cnicos?|respons[aá]vel|equipe)\s*:\s*/i, '')
+        .replace(/^(t[eé]cnicos?|equipe)\s+/i, '')
+        .trim();
+
+    if (!value || /^(sem|nenhum|nenhuma|n[aã]o\s+(tem|h[aá]|possui))/i.test(value)) {
+        return { main: '', aux: [] };
+    }
+
+    const parts = value
+        .split(/\s*(?:,|;|\/|\s+-\s+|\s+e\s+)\s*/i)
+        .map(item => item.trim())
+        .filter(Boolean);
+
+    return { main: parts[0] || '', aux: parts.slice(1) };
+}
+
+function normalizeStatus(rawStatus, isEncerrado) {
+    const s = norm(rawStatus || '');
+    if (/encerr|finaliz|conclu|fechad/.test(s)) return 'Encerrada';
+    if (/abert|pendente|aguard|agendad/.test(s)) return 'Aberta';
+    if (/execu|andamento|desloc|rota|em atendimento/.test(s)) return 'Em execução';
+    return isEncerrado ? 'Encerrada' : 'Aberta';
+}
+
+// Lê o HTML de /admin/atendimento/os/{id}/agenda/evento/.
+// Os índices fixos antigos (1, 3, 5, 11, 13, 21, 25) continuam como fallback,
+// e os campos extras (situação, técnicos, motivo, problema, endereço) são
+// localizados pelos rótulos da tabela.
+function parseAgendaEvento(html) {
+    const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    const $doc = $(doc);
+    const tds = $doc.find('table td');
+    const txt = i => tds.eq(i).text().replace(/\s+/g, ' ').trim();
+    const lnk = i => tds.eq(i).find('a').attr('href') || '';
+
+    const fields = {};
+    const addField = (label, $value) => {
+        const key = norm(label).replace(/[^a-z0-9]+/g, ' ').trim();
+        if (!key || !$value || !$value.length) return;
+        const value = $value.text().replace(/\s+/g, ' ').trim();
+        if (!(key in fields) || (!fields[key].text && value)) {
+            fields[key] = {
+                text: value,
+                link: $value.find('a').attr('href') || ''
+            };
+        }
+    };
+
+    $doc.find('tr').each(function () {
+        const $cells = $(this).children('td, th');
+        if ($cells.length < 2) return;
+        for (let i = 0; i + 1 < $cells.length; i += 2) {
+            addField($cells.eq(i).text(), $cells.eq(i + 1));
+        }
+    });
+
+    if (!Object.keys(fields).length) {
+        for (let i = 0; i + 1 < tds.length; i += 2) {
+            addField(tds.eq(i).text(), tds.eq(i + 1));
+        }
+    }
+
+    const field = (...keys) => {
+        for (const key of keys) {
+            if (fields[key]) return fields[key];
+            if (key.length >= 4) {
+                const found = Object.keys(fields).find(label => label.includes(key));
+                if (found) return fields[found];
+            }
+        }
+        return { text: '', link: '' };
+    };
+
+    const ocorrencia = field('ocorrencia', 'numero da os', 'ordem de servico');
+    const cadastro = field('cadastro', 'data cadastro', 'data de cadastro');
+    const abertaPor = field('aberta por', 'aberto por', 'aberta em', 'usuario');
+    const situacao = field('situacao atual', 'situacao', 'status');
+    const agendamento = field('agendamento', 'data agendamento', 'data de agendamento');
+    const cliente = field('cliente');
+    const tecnicos = field('tecnicos', 'tecnico responsavel', 'responsavel tecnico', 'tecnico', 'equipe');
+    const motivo = field('motivo', 'motivo da os', 'tipo de servico', 'servico');
+    const problema = field('problema reportado', 'problema', 'descricao', 'conteudo', 'observacao', 'observacoes');
+    const finalizacao = field('finalizacao', 'data finalizacao', 'data de finalizacao');
+    const finalizadoPor = field('finalizado por', 'finalizada por');
+    const enderecoFull = field('endereco completo', 'endereco', 'logradouro');
+    const numeroEndereco = field('numero endereco', 'numero do endereco', 'num endereco');
+    const complemento = field('complemento');
+    const bairro = field('bairro');
+    const cidade = field('cidade', 'municipio');
+    const uf = field('uf', 'estado');
+
+    const clienteText = cliente.text || txt(13);
+
+    // O número antes do nome é o código do contrato.
+    // Exemplo: "12355 - MARCIO ROBERTO DA SILVA".
+    const contratoMatch = clienteText.match(/^\s*(\d+)\s*[-–]\s*/);
+
+    const detail = {
+        ocorrenciaText: ocorrencia.text || txt(1),
+        ocorrenciaLink: ocorrencia.link || lnk(1),
+        dataCadastro: cadastro.text || txt(3),
+        abertaPor: cap(abertaPor.text || txt(5)),
+        dataAgendamento: agendamento.text || txt(11),
+        clienteText,
+        contratoCodigo: contratoMatch ? contratoMatch[1] : '',
+        clienteLink: cliente.link || lnk(13),
+        dataFinalizacao: finalizacao.text || txt(21),
+        finalizadoPor: cap(finalizadoPor.text || txt(25))
+    };
+
+    return {
+        detail,
+        raw: {
+            situacao: situacao.text || '',
+            tecnicos: tecnicos.text || '',
+            motivo: motivo.text || '',
+            conteudo: problema.text || '',
+            endereco: {
+                logradouro: enderecoFull.text || '',
+                numero: numeroEndereco.text || '',
+                complemento: complemento.text || '',
+                bairro: bairro.text || '',
+                cidade: cidade.text || '',
+                uf: uf.text || ''
+            }
+        }
+    };
+}
+
+function fetchEventoHtml(id, attempt = 1) {
     return limited(() => new Promise(resolve => {
         $.ajax({
-            url: `/api/os/list/id/${id}`,
-            method: 'POST',
-            success: data => resolve(data || {}),
+            url: eventoOsUrl(id),
+            method: 'GET',
+            dataType: 'html',
+            success: html => resolve(html || ''),
             error: err => {
-                console.error('Erro ao buscar dados:', err);
+                console.error('Erro ao buscar dados da OS:', id, err);
                 resolve(null);
             }
         });
-    })).then(data => {
-        if (data !== null) return data;
+    })).then(html => {
+        if (html !== null) return html;
         if (attempt < 2) {
-            return new Promise(r => setTimeout(r, 500)).then(() => fetchDataFromAPI(id, attempt + 1));
+            return new Promise(r => setTimeout(r, 500)).then(() => fetchEventoHtml(id, attempt + 1));
         }
-        return {};
+        return null;
     });
 }
 
-// Detalhe da OS: só é buscado quando o modal é aberto (e fica em cache)
+function buildFallbackInfo(id, ev) {
+    const title = parseEventTitle(ev && ev.title);
+    return {
+        os_id: id,
+        os_status_txt: normalizeStatus('', ev && ev.situation),
+        cliente: title.cliente || cleanEventText(ev && ev.title) || String(id),
+        os_motivo_descricao: title.motivo || '',
+        os_tecnico_responsavel: title.tecnico || '',
+        os_tecnicos_auxiliares: [],
+        os_conteudo: '',
+        endereco_logradouro: '',
+        endereco_numero: '',
+        endereco_complemento: '',
+        endereco_bairro: '',
+        endereco_cidade: '',
+        endereco_uf: ''
+    };
+}
+
+// Cache por código para evitar consultas repetidas do mesmo contrato.
+const clienteContratoCache = new Map();
+
+function normalizarEnderecoAPI(endereco) {
+    if (!endereco) return null;
+
+    if (typeof endereco === 'string') {
+        const partes = endereco
+            .split(',')
+            .map(x => x.trim())
+            .filter(Boolean);
+
+        return {
+            logradouro: partes[0] || '',
+            numero: '',
+            complemento: '',
+            bairro: '',
+            cidade: '',
+            uf: ''
+        };
+    }
+
+    if (typeof endereco !== 'object') return null;
+
+    const get = (...keys) => {
+        for (const key of keys) {
+            const value = endereco[key];
+
+            if (
+                value !== undefined &&
+                value !== null &&
+                String(value).trim()
+            ) {
+                return String(value).trim();
+            }
+        }
+
+        return '';
+    };
+
+    return {
+        logradouro: get('logradouro', 'endereco', 'rua', 'tipo_logradouro'),
+        numero: get('numero', 'num'),
+        complemento: get('complemento'),
+        bairro: get('bairro'),
+        cidade: get('cidade', 'municipio'),
+        uf: get('uf', 'estado')
+    };
+}
+
+function buscarEnderecoContrato(contratoCodigo) {
+    const codigo = String(contratoCodigo || '').trim();
+
+    if (!codigo) return Promise.resolve(null);
+
+    if (clienteContratoCache.has(codigo)) {
+        return clienteContratoCache.get(codigo);
+    }
+
+    const request = limited(() => $.ajax({
+        url: '/api/ura/clientes/',
+        method: 'POST',
+        contentType: 'application/json',
+        dataType: 'json',
+        data: JSON.stringify({
+            contrato: Number(codigo)
+        }),
+        beforeSend: function (xhr) {
+                    xhr.setRequestHeader("Authorization", "Basic " + token);
+                }
+    })).then(data => {
+        const clientes = Array.isArray(data)
+            ? data
+            : (data?.clientes || []);
+
+        for (const cliente of clientes) {
+            const contratos = Array.isArray(cliente?.contratos)
+                ? cliente.contratos
+                : [];
+
+            const contrato = contratos.find(item =>
+    String(item?.id ?? item?.contrato ?? '').trim() === codigo
+);
+
+            if (!contrato) continue;
+
+            // Primeiro tenta obter o endereço do serviço.
+            const servicos = Array.isArray(contrato.servicos)
+                ? contrato.servicos
+                : [];
+
+            for (const servico of servicos) {
+                const enderecoServico = normalizarEnderecoAPI(
+                    servico?.endereco
+                );
+
+                if (
+                    enderecoServico &&
+                    Object.values(enderecoServico).some(Boolean)
+                ) {
+                    return enderecoServico;
+                }
+            }
+
+            // Se não encontrar endereço no serviço, usa o endereço do cliente.
+            const enderecoCliente = normalizarEnderecoAPI(
+                cliente?.endereco
+            );
+
+            if (
+                enderecoCliente &&
+                Object.values(enderecoCliente).some(Boolean)
+            ) {
+                return enderecoCliente;
+            }
+        }
+
+        console.warn(
+            '[Agenda Plus] Contrato não localizado na API de clientes:',
+            codigo,
+            data
+        );
+
+        return null;
+
+    }).catch(error => {
+        console.error(
+            '[Agenda Plus] Erro ao consultar endereço do contrato:',
+            codigo,
+            error
+        );
+
+        return null;
+    });
+
+    clienteContratoCache.set(codigo, request);
+
+    return request;
+}
+
+function enrichOsInfo(parsed, id, ev, enderecoAPI = null) {
+    const raw = parsed.raw || {};
+    const title = parseEventTitle(ev && ev.title);
+    const fallback = buildFallbackInfo(id, ev);
+    const techs = splitTechnicians(raw.tecnicos);
+
+    // Prioriza o endereço retornado pela API.
+    const endereco = enderecoAPI || raw.endereco || {};
+
+    const cliente = parsed.detail.clienteText ||
+        title.cliente ||
+        fallback.cliente;
+
+    const motivo = raw.motivo || title.motivo || '';
+
+    return {
+        os_id: id,
+        os_status_txt: normalizeStatus(raw.situacao, ev && ev.situation),
+        cliente,
+        os_motivo_descricao: motivo,
+        os_tecnico_responsavel: techs.main || title.tecnico || '',
+        os_tecnicos_auxiliares: techs.aux,
+        os_conteudo: raw.conteudo || '',
+
+        endereco_logradouro: endereco.logradouro || '',
+        endereco_numero: endereco.numero || '',
+        endereco_complemento: endereco.complemento || '',
+        endereco_bairro: endereco.bairro || '',
+        endereco_cidade: endereco.cidade || '',
+        endereco_uf: endereco.uf || ''
+    };
+}
+
+async function fetchDataFromAPI(id, attempt = 1, ev = null) {
+    const html = await fetchEventoHtml(id, attempt);
+
+    if (html === null) {
+        return buildFallbackInfo(id, ev);
+    }
+
+    const parsed = parseAgendaEvento(html);
+
+    // Consulta o endereço usando o código do contrato extraído do cliente.
+    const enderecoAPI = await buscarEnderecoContrato(
+        parsed.detail.contratoCodigo
+    );
+
+    const info = enrichOsInfo(
+        parsed,
+        id,
+        ev,
+        enderecoAPI
+    );
+
+    if (!parsed.detail.clienteText) {
+        parsed.detail.clienteText = info.cliente;
+    }
+
+    if (!parsed.detail.ocorrenciaText) {
+        parsed.detail.ocorrenciaText = String(id);
+    }
+
+    // Preserva o texto original do cliente para o modal.
+    osDetail[id] = parsed.detail;
+
+    return info;
+}
+
+// Detalhe da OS: usa o mesmo HTML já carregado pelo card; se o modal abrir antes,
+// busca na hora e guarda em cache.
 function fetchDetail(id) {
     if (osDetail[id]) return Promise.resolve(osDetail[id]);
-    return new Promise(resolve => {
-        $.get(`/admin/atendimento/os/${id}/agenda/evento/`)
-            .done(html => {
-                const doc = new DOMParser().parseFromString(html, 'text/html'); // não executa scripts
-                const tds = $(doc.body).find('table td');
-                const txt = i => $(tds[i]).text().trim();
-                const lnk = i => $(tds[i]).find('a').attr('href') || '';
-                const d = {
-                    ocorrenciaText: txt(1),
-                    ocorrenciaLink: lnk(1),
-                    dataCadastro: txt(3),
-                    abertaPor: cap(txt(5)),
-                    dataAgendamento: txt(11),
-                    clienteText: txt(13),
-                    clienteLink: lnk(13),
-                    dataFinalizacao: txt(21),
-                    finalizadoPor: cap(txt(25))
-                };
-                osDetail[id] = d;
-                resolve(d);
-            })
-            .fail(() => resolve({}));
+    return fetchEventoHtml(id).then(html => {
+        if (!html) return {};
+        const parsed = parseAgendaEvento(html);
+        if (!parsed.detail.ocorrenciaText) parsed.detail.ocorrenciaText = String(id);
+        osDetail[id] = parsed.detail;
+        return parsed.detail;
     });
 }
 
@@ -1026,7 +1436,7 @@ function bindEvents() {
 // RENDERIZAÇÃO
 // =========================
 async function buildService(ev) {
-    const info = await fetchDataFromAPI(ev.id);
+    const info = await fetchDataFromAPI(ev.id, 1, ev);
     const time = ev.date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
     if (!info.os_id) {
@@ -1048,10 +1458,12 @@ async function buildService(ev) {
     const statusClass = statusMap[info.os_status_txt] || 'open';
     const statusLabel = labelMap[info.os_status_txt] || 'Em Aberto';
 
-    const endereco = `
-        ${esc(info.endereco_logradouro)} ${esc(info.endereco_numero)} ${esc(info.endereco_complemento)}<br>
-        ${esc(info.endereco_bairro)}, ${esc(info.endereco_cidade)}-${esc(info.endereco_uf)}
-    `.trim();
+    const enderecoLinha1 = [info.endereco_logradouro, info.endereco_numero, info.endereco_complemento]
+        .filter(Boolean).map(esc).join(' ');
+    const enderecoCidadeUf = [info.endereco_cidade, info.endereco_uf].filter(Boolean).join('-');
+    const enderecoLinha2 = [info.endereco_bairro, enderecoCidadeUf]
+        .filter(Boolean).map(esc).join(', ');
+    const endereco = [enderecoLinha1, enderecoLinha2].filter(Boolean).join('<br>');
 
     let tecnicos = '';
     if (info.os_tecnico_responsavel) {
