@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SGP Data Agendamento
 // @namespace    http://tampermonkey.net/
-// @version      3.0
+// @version      3.1
 // @description  Botões de busca rápida (Hoje, 15 dias, Mês) e menu Opções com período personalizado
 // @author       Roberth e Thiago
 // @match        https://fastconnect.sgp.net.br/admin/atendimento/agenda/view/*
